@@ -84,6 +84,7 @@ class MusicPlaybackService : Service() {
             isActive = true
         }
         loadSyncedOrScan()
+        updateMediaSession(PlaybackStateCompat.STATE_PAUSED)
     }
 
     override fun onBind(intent: Intent?): IBinder = binder
@@ -301,6 +302,33 @@ class MusicPlaybackService : Service() {
         playAt(prev)
     }
 
+    fun getPositionMs(): Int = try { mediaPlayer?.currentPosition ?: 0 } catch (_: Exception) { 0 }
+    fun getDurationMs(): Int = try { mediaPlayer?.duration ?: 0 } catch (_: Exception) { 0 }
+    fun seekToMs(ms: Int) {
+        try { mediaPlayer?.seekTo(ms) } catch (_: Exception) {}
+    }
+    fun setPlayerVolume(vol: Float) {
+        val v = vol.coerceIn(0f, 1f)
+        try { mediaPlayer?.setVolume(v, v) } catch (_: Exception) {}
+    }
+    fun applyCustomEqCsv(csv: String) {
+        val eq = equalizer ?: return
+        try {
+            val vals = csv.split(",").mapNotNull { it.trim().toFloatOrNull() }
+            if (vals.isEmpty()) return
+            val bands = eq.numberOfBands.toInt()
+            val range = eq.bandLevelRange
+            val min = range[0].toInt()
+            val max = range[1].toInt()
+            for (b in 0 until bands) {
+                val mappedIdx = (b * vals.size) / bands
+                val db = vals.getOrElse(mappedIdx) { 0f }.coerceIn(-12f, 12f)
+                val lvl = ((db / 12f) * max).toInt().coerceIn(min, max).toShort()
+                eq.setBandLevel(b.toShort(), lvl)
+            }
+        } catch (_: Exception) {}
+    }
+
     fun applyEqPreset(presetIdx: Int) {
         eqPresetIndex = presetIdx
         val eq = equalizer ?: return
@@ -390,9 +418,10 @@ class MusicPlaybackService : Service() {
             this, 0, Intent(this, MainActivity::class.java),
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
-        val prevPi = PendingIntent.getService(this, 1, Intent(this, MusicPlaybackService::class.java).setAction(ACTION_PREV), PendingIntent.FLAG_IMMUTABLE)
-        val playPi = PendingIntent.getService(this, 2, Intent(this, MusicPlaybackService::class.java).setAction(ACTION_PLAY_PAUSE), PendingIntent.FLAG_IMMUTABLE)
-        val nextPi = PendingIntent.getService(this, 3, Intent(this, MusicPlaybackService::class.java).setAction(ACTION_NEXT), PendingIntent.FLAG_IMMUTABLE)
+        val piFlags = PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        val prevPi = PendingIntent.getService(this, 1, Intent(this, MusicPlaybackService::class.java).setAction(ACTION_PREV), piFlags)
+        val playPi = PendingIntent.getService(this, 2, Intent(this, MusicPlaybackService::class.java).setAction(ACTION_PLAY_PAUSE), piFlags)
+        val nextPi = PendingIntent.getService(this, 3, Intent(this, MusicPlaybackService::class.java).setAction(ACTION_NEXT), piFlags)
 
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setContentTitle(customTitle ?: tr?.title ?: "교대근무표 뮤직")

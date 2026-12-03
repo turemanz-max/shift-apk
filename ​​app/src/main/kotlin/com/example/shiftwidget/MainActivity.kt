@@ -233,6 +233,32 @@ class MainActivity : AppCompatActivity() {
         }
 
         @JavascriptInterface
+        fun getPlaybackStatus(): String {
+            val svc = musicService ?: return "{}"
+            val obj = JSONObject()
+            obj.put("index", svc.currentIndex)
+            obj.put("playing", svc.isPlayingState)
+            obj.put("positionMs", svc.getPositionMs())
+            obj.put("durationMs", svc.getDurationMs())
+            return obj.toString()
+        }
+
+        @JavascriptInterface
+        fun seekToMs(ms: Int) {
+            musicService?.seekToMs(ms)
+        }
+
+        @JavascriptInterface
+        fun setNativeVolume(vol: Float) {
+            musicService?.setPlayerVolume(vol)
+        }
+
+        @JavascriptInterface
+        fun setNativeEq(csv: String) {
+            musicService?.applyCustomEqCsv(csv)
+        }
+
+        @JavascriptInterface
         fun saveAlarmConfig(enabled: Boolean, dayTime: String, nightTime: String, eveTime: String) {
             getSharedPreferences("shift_prefs", Context.MODE_PRIVATE).edit()
                 .putBoolean("alarm_enabled", enabled)
