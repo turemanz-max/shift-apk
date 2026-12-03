@@ -25,12 +25,14 @@ import android.support.v4.media.session.PlaybackStateCompat
 import androidx.core.app.NotificationCompat
 import androidx.media.app.NotificationCompat.MediaStyle
 import androidx.media.session.MediaButtonReceiver
+import org.json.JSONArray
 
 data class LocalTrack(
     val id: Long,
     val title: String,
     val artist: String,
-    val uri: Uri
+    val uri: Uri,
+    val size: Long = 0L
 )
 
 class MusicPlaybackService : Service() {
@@ -73,25 +75,15 @@ class MusicPlaybackService : Service() {
 
         mediaSession = MediaSessionCompat(this, "ShiftMusicSession").apply {
             setCallback(object : MediaSessionCompat.Callback() {
-                override fun onPlay() {
-                    resumeOrStartFirst()
-                }
-                override fun onPause() {
-                    pauseTrack()
-                }
-                override fun onSkipToNext() {
-                    nextTrack()
-                }
-                override fun onSkipToPrevious() {
-                    prevTrack()
-                }
-                override fun onStop() {
-                    pauseTrack()
-                }
+                override fun onPlay() { resumeOrStartFirst() }
+                override fun onPause() { pauseTrack() }
+                override fun onSkipToNext() { nextTrack() }
+                override fun onSkipToPrevious() { prevTrack() }
+                override fun onStop() { pauseTrack() }
             })
             isActive = true
         }
-        scanDeviceMusic()
+        loadSyncedOrScan()
     }
 
     override fun onBind(intent: Intent?): IBinder = binder
@@ -100,7 +92,7 @@ class MusicPlaybackService : Service() {
         MediaButtonReceiver.handleIntent(mediaSession, intent)
         when (intent?.action) {
             ACTION_BT_AUTO_PLAY -> {
-                if (tracks.isEmpty()) scanDeviceMusic()
+                loadSyncedOrScan()
                 if (!isPlayingState && tracks.isNotEmpty()) {
                     startForeground(NOTIF_ID, buildNotification())
                     resumeOrStartFirst()
@@ -119,31 +111,88 @@ class MusicPlaybackService : Service() {
         return START_STICKY
     }
 
+    fun loadSyncedOrScan() {
+        val prefs = getSharedPreferences("shift_music_prefs", Context.MODE_PRIVATE)
+        val raw = prefs.getString("synced_playlist_json", null)
+        if (!raw.isNullOrBlank()) {
+            try {
+                val arr = JSONArray(raw)
+                if (arr.length() > 0) {
+                    val synced = mutableListOf<LocalTrack>()
+                    for (i in 0 until arr.length()) {
+                        val o = arr.getJSONObject(i)
+                        val uriStr = o.optString("uri", "")
+                        if (uriStr.isBlank()) continue
+                        synced.add(
+                            LocalTrack(
+                                id = i.toLong(),
+                                title = o.optString("name", "Unknown"),
+                                artist = "",
+                                uri = Uri.parse(uriStr),
+                                size = o.optLong("size", 0L)
+                            )
+                        )
+                    }
+                    if (synced.isNotEmpty()) {
+                        tracks = synced
+                        if (currentIndex >= tracks.size) currentIndex = 0
+                        return
+                    }
+                }
+            } catch (_: Exception) {}
+        }
+        scanDeviceMusic()
+    }
+
+    fun updateSyncedPlaylist(json: String) {
+        getSharedPreferences("shift_music_prefs", Context.MODE_PRIVATE)
+            .edit().putString("synced_playlist_json", json).apply()
+        loadSyncedOrScan()
+    }
+
     fun scanDeviceMusic(): List<LocalTrack> {
         val list = mutableListOf<LocalTrack>()
         val uri = MediaStore.Audio.Media.EXTERNAL_CONTENT_URI
+        val pathColName = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            MediaStore.Audio.Media.RELATIVE_PATH
+        } else {
+            @Suppress("DEPRECATION")
+            MediaStore.Audio.Media.DATA
+        }
         val proj = arrayOf(
             MediaStore.Audio.Media._ID,
             MediaStore.Audio.Media.TITLE,
             MediaStore.Audio.Media.ARTIST,
             MediaStore.Audio.Media.IS_MUSIC,
-            MediaStore.Audio.Media.DURATION
+            MediaStore.Audio.Media.DURATION,
+            MediaStore.Audio.Media.SIZE,
+            pathColName
         )
         val sel = "${MediaStore.Audio.Media.IS_MUSIC} != 0"
+        val junkKeywords = listOf(
+            "call", "record", "voice", "sound", "notification", "ringtone",
+            "alarm", "kakaotalk", "whatsapp", "telegram", "통화", "녹음", "음성"
+        )
         try {
             contentResolver.query(uri, proj, sel, null, "${MediaStore.Audio.Media.TITLE} ASC")?.use { c ->
                 val idCol = c.getColumnIndexOrThrow(MediaStore.Audio.Media._ID)
                 val titleCol = c.getColumnIndexOrThrow(MediaStore.Audio.Media.TITLE)
                 val artistCol = c.getColumnIndexOrThrow(MediaStore.Audio.Media.ARTIST)
                 val durCol = c.getColumnIndexOrThrow(MediaStore.Audio.Media.DURATION)
+                val sizeCol = c.getColumnIndex(MediaStore.Audio.Media.SIZE)
+                val pathCol = c.getColumnIndex(pathColName)
                 while (c.moveToNext()) {
                     val dur = c.getLong(durCol)
-                    if (dur < 5000) continue // 5초 미만 알림음 제외
-                    val id = c.getLong(idCol)
+                    if (dur < 30000) continue
+                    val relPath = (if (pathCol >= 0) c.getString(pathCol) else "")?.lowercase() ?: ""
                     val title = c.getString(titleCol) ?: "Unknown"
+                    val titleLower = title.lowercase()
+                    if (junkKeywords.any { relPath.contains(it) || titleLower.startsWith(it) }) continue
+                    val id = c.getLong(idCol)
                     val artist = c.getString(artistCol) ?: ""
+                    val sz = if (sizeCol >= 0) c.getLong(sizeCol) else 0L
                     val contentUri = ContentUris.withAppendedId(MediaStore.Audio.Media.EXTERNAL_CONTENT_URI, id)
-                    list.add(LocalTrack(id, title, artist, contentUri))
+                    list.add(LocalTrack(id, title, artist, contentUri, sz))
                 }
             }
         } catch (_: Exception) {
@@ -154,8 +203,55 @@ class MusicPlaybackService : Service() {
         return tracks
     }
 
+    fun playDirectUri(uriStr: String, title: String, idx: Int) {
+        if (!requestAudioFocus()) return
+        if (idx >= 0) currentIndex = idx
+        getSharedPreferences("shift_music_prefs", Context.MODE_PRIVATE)
+            .edit().putInt("last_track_idx", currentIndex.coerceAtLeast(0)).apply()
+        try {
+            equalizer?.release()
+            equalizer = null
+            mediaPlayer?.release()
+            mediaPlayer = MediaPlayer().apply {
+                setWakeMode(applicationContext, PowerManager.PARTIAL_WAKE_LOCK)
+                setAudioAttributes(
+                    AudioAttributes.Builder()
+                        .setUsage(AudioAttributes.USAGE_MEDIA)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+                        .build()
+                )
+                setDataSource(applicationContext, Uri.parse(uriStr))
+                setOnCompletionListener { nextTrack() }
+                prepare()
+                start()
+            }
+            setupEqualizer(mediaPlayer!!.audioSessionId)
+            isPlayingState = true
+            mediaSession.setMetadata(
+                MediaMetadataCompat.Builder()
+                    .putString(MediaMetadataCompat.METADATA_KEY_TITLE, title)
+                    .putString(MediaMetadataCompat.METADATA_KEY_ARTIST, "교대근무표 뮤직")
+                    .build()
+            )
+            mediaSession.setPlaybackState(
+                PlaybackStateCompat.Builder()
+                    .setActions(
+                        PlaybackStateCompat.ACTION_PLAY or PlaybackStateCompat.ACTION_PAUSE or
+                            PlaybackStateCompat.ACTION_PLAY_PAUSE or PlaybackStateCompat.ACTION_SKIP_TO_NEXT or
+                            PlaybackStateCompat.ACTION_SKIP_TO_PREVIOUS
+                    )
+                    .setState(PlaybackStateCompat.STATE_PLAYING, 0L, 1.0f)
+                    .build()
+            )
+            startForeground(NOTIF_ID, buildNotification(title))
+            onStateChanged?.invoke()
+        } catch (_: Exception) {
+            isPlayingState = false
+        }
+    }
+
     fun resumeOrStartFirst() {
-        if (tracks.isEmpty()) scanDeviceMusic()
+        if (tracks.isEmpty()) loadSyncedOrScan()
         if (tracks.isEmpty()) return
         if (currentIndex < 0 || currentIndex >= tracks.size) {
             val prefs = getSharedPreferences("shift_music_prefs", Context.MODE_PRIVATE)
@@ -178,38 +274,8 @@ class MusicPlaybackService : Service() {
 
     fun playAt(index: Int) {
         if (index !in tracks.indices) return
-        if (!requestAudioFocus()) return
-        currentIndex = index
-        getSharedPreferences("shift_music_prefs", Context.MODE_PRIVATE)
-            .edit().putInt("last_track_idx", index).apply()
-
         val tr = tracks[index]
-        try {
-            equalizer?.release()
-            equalizer = null
-            mediaPlayer?.release()
-            mediaPlayer = MediaPlayer().apply {
-                setWakeMode(applicationContext, PowerManager.PARTIAL_WAKE_LOCK)
-                setAudioAttributes(
-                    AudioAttributes.Builder()
-                        .setUsage(AudioAttributes.USAGE_MEDIA)
-                        .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
-                        .build()
-                )
-                setDataSource(applicationContext, tr.uri)
-                setOnCompletionListener { nextTrack() }
-                prepare()
-                start()
-            }
-            setupEqualizer(mediaPlayer!!.audioSessionId)
-            isPlayingState = true
-            updateMediaSession(PlaybackStateCompat.STATE_PLAYING)
-            startForeground(NOTIF_ID, buildNotification())
-            onStateChanged?.invoke()
-        } catch (_: Exception) {
-            isPlayingState = false
-            onStateChanged?.invoke()
-        }
+        playDirectUri(tr.uri.toString(), tr.title, index)
     }
 
     fun pauseTrack() {
@@ -243,7 +309,6 @@ class MusicPlaybackService : Service() {
             val range = eq.bandLevelRange
             val min = range[0].toInt()
             val max = range[1].toInt()
-            // 0:기본, 1:초저음, 2:보컬, 3:록, 4:재즈
             val ratios = when (presetIdx) {
                 1 -> listOf(0.85f, 0.55f, 0.0f, 0.15f, 0.25f)
                 2 -> listOf(-0.2f, 0.1f, 0.65f, 0.5f, 0.15f)
@@ -294,7 +359,7 @@ class MusicPlaybackService : Service() {
             mediaSession.setMetadata(
                 MediaMetadataCompat.Builder()
                     .putString(MediaMetadataCompat.METADATA_KEY_TITLE, tr.title)
-                    .putString(MediaMetadataCompat.METADATA_KEY_ARTIST, tr.artist.ifBlank { "내 음악" })
+                    .putString(MediaMetadataCompat.METADATA_KEY_ARTIST, tr.artist.ifBlank { "교대근무표 뮤직" })
                     .build()
             )
         }
@@ -319,7 +384,7 @@ class MusicPlaybackService : Service() {
         }
     }
 
-    private fun buildNotification(): Notification {
+    private fun buildNotification(customTitle: String? = null): Notification {
         val tr = tracks.getOrNull(currentIndex)
         val openIntent = PendingIntent.getActivity(
             this, 0, Intent(this, MainActivity::class.java),
@@ -330,8 +395,8 @@ class MusicPlaybackService : Service() {
         val nextPi = PendingIntent.getService(this, 3, Intent(this, MusicPlaybackService::class.java).setAction(ACTION_NEXT), PendingIntent.FLAG_IMMUTABLE)
 
         return NotificationCompat.Builder(this, CHANNEL_ID)
-            .setContentTitle(tr?.title ?: "교대근무표 뮤직")
-            .setContentText(tr?.artist?.ifBlank { "자동차 블루투스 자동재생 대기중" } ?: "재생 준비됨")
+            .setContentTitle(customTitle ?: tr?.title ?: "교대근무표 뮤직")
+            .setContentText(tr?.artist?.ifBlank { "자동차 블루투스 자동재생" } ?: "재생 준비됨")
             .setSmallIcon(android.R.drawable.ic_media_play)
             .setContentIntent(openIntent)
             .addAction(android.R.drawable.ic_media_previous, "이전", prevPi)
