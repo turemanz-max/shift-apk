@@ -172,6 +172,10 @@ class MainActivity : AppCompatActivity() {
 
         @JavascriptInterface
         fun playUri(uri: String, title: String, idx: Int) {
+            try {
+                val fgIntent = Intent(this@MainActivity, MusicPlaybackService::class.java)
+                ContextCompat.startForegroundService(this@MainActivity, fgIntent)
+            } catch (_: Exception) {}
             val svc = musicService
             if (svc != null) {
                 svc.playDirectUri(uri, title, idx)

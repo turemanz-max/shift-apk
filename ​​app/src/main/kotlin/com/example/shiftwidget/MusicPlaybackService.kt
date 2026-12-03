@@ -407,6 +407,13 @@ class MusicPlaybackService : Service() {
             .build()
     }
 
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        // 앱을 최근 목록에서 닫아도 재생 중이면 계속 재생 유지
+        if (!isPlayingState) {
+            super.onTaskRemoved(rootIntent)
+        }
+    }
+
     override fun onDestroy() {
         equalizer?.release()
         mediaPlayer?.release()
