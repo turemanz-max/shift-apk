@@ -100,15 +100,27 @@ class ShiftWidgetProvider : AppWidgetProvider() {
 
             // 위젯 터치 시 근무표(MainActivity) 바로 열기
             val launchIntent = Intent(context, MainActivity::class.java).apply {
-                flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
+                action = "com.example.shiftwidget.OPEN_CALENDAR"
+                putExtra("open_tab", "calendar")
+                flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP
             }
             val pendingIntent = PendingIntent.getActivity(
                 context, appWidgetId, launchIntent,
                 PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
             )
             views.setOnClickPendingIntent(R.id.widget_root, pendingIntent)
+            views.setOnClickPendingIntent(R.id.widget_col_left, pendingIntent)
+            views.setOnClickPendingIntent(R.id.widget_col_right, pendingIntent)
 
             appWidgetManager.updateAppWidget(appWidgetId, views)
+        }
+
+        fun updateAllWidgets(context: Context) {
+            val mgr = AppWidgetManager.getInstance(context)
+            val ids = mgr.getAppWidgetIds(android.content.ComponentName(context, ShiftWidgetProvider::class.java))
+            for (id in ids) {
+                updateAppWidget(context, mgr, id)
+            }
         }
     }
 }

@@ -226,9 +226,20 @@ class MainActivity : AppCompatActivity() {
 
         setContentView(root)
 
+        ShiftWidgetProvider.updateAllWidgets(this)
+
         val svcIntent = Intent(this, MusicPlaybackService::class.java)
         startService(svcIntent)
         bindService(svcIntent, conn, Context.BIND_AUTO_CREATE)
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        if (intent.getStringExtra("open_tab") == "calendar" || intent.action == "com.example.shiftwidget.OPEN_CALENDAR") {
+            webView.visibility = View.VISIBLE
+            musicPanel.visibility = View.GONE
+        }
     }
 
     private fun refreshMusicUI() {
