@@ -82,7 +82,9 @@ class ShiftWidgetProvider : AppWidgetProvider() {
             fun shiftTextColor(s: String): Int = if (s == "주") 0xFF111827.toInt() else 0xFFFFFFFF.toInt()
 
             val views = RemoteViews(context.packageName, R.layout.widget_shift_2day)
-            views.setTextViewText(R.id.tv_today_day, today.dayOfMonth.toString())
+            val todayLabel = String.format("%02d/%02d", today.monthValue, today.dayOfMonth)
+            val tmrLabel = String.format("%02d/%02d", tomorrow.monthValue, tomorrow.dayOfMonth)
+            views.setTextViewText(R.id.tv_today_day, todayLabel)
             views.setTextViewText(R.id.tv_today_dow, getKoreanDow(today))
             views.setTextColor(R.id.tv_today_day, dateColor(today))
             views.setTextColor(R.id.tv_today_dow, dateColor(today))
@@ -90,7 +92,7 @@ class ShiftWidgetProvider : AppWidgetProvider() {
             views.setTextColor(R.id.tv_today_shift, shiftTextColor(todayShift))
             views.setInt(R.id.tv_today_shift, "setBackgroundResource", getCircleDrawable(todayShift))
 
-            views.setTextViewText(R.id.tv_tmr_day, tomorrow.dayOfMonth.toString())
+            views.setTextViewText(R.id.tv_tmr_day, tmrLabel)
             views.setTextViewText(R.id.tv_tmr_dow, getKoreanDow(tomorrow))
             views.setTextColor(R.id.tv_tmr_day, dateColor(tomorrow))
             views.setTextColor(R.id.tv_tmr_dow, dateColor(tomorrow))
@@ -100,17 +102,20 @@ class ShiftWidgetProvider : AppWidgetProvider() {
 
             // 위젯 터치 시 근무표(MainActivity) 바로 열기
             val launchIntent = Intent(context, MainActivity::class.java).apply {
-                action = "com.example.shiftwidget.OPEN_CALENDAR"
+                action = Intent.ACTION_MAIN
+                addCategory(Intent.CATEGORY_LAUNCHER)
                 putExtra("open_tab", "calendar")
-                flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP
+                flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED
             }
             val pendingIntent = PendingIntent.getActivity(
-                context, appWidgetId, launchIntent,
+                context, 1001 + appWidgetId, launchIntent,
                 PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
             )
             views.setOnClickPendingIntent(R.id.widget_root, pendingIntent)
             views.setOnClickPendingIntent(R.id.widget_col_left, pendingIntent)
             views.setOnClickPendingIntent(R.id.widget_col_right, pendingIntent)
+            views.setOnClickPendingIntent(R.id.tv_today_shift, pendingIntent)
+            views.setOnClickPendingIntent(R.id.tv_tmr_shift, pendingIntent)
 
             appWidgetManager.updateAppWidget(appWidgetId, views)
         }

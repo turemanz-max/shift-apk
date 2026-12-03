@@ -100,7 +100,20 @@ class MainActivity : AppCompatActivity() {
             settings.javaScriptEnabled = true
             settings.domStorageEnabled = true
             settings.mediaPlaybackRequiresUserGesture = false
-            webViewClient = WebViewClient()
+            webViewClient = object : WebViewClient() {
+                override fun onPageFinished(view: WebView?, url: String?) {
+                    super.onPageFinished(view, url)
+                    view?.evaluateJavascript(
+                        "(function(){try{var s=JSON.parse(localStorage.getItem('shift4x2_alarm_app_v4')||'{}');return String(s.myTeam!=null?s.myTeam:1);}catch(e){return '1';}})()"
+                    ) { res ->
+                        val idx = res?.replace("\"", "")?.trim()?.toIntOrNull() ?: 1
+                        val teamLetter = listOf("A", "B", "C", "D").getOrElse(idx) { "B" }
+                        getSharedPreferences("shift_prefs", Context.MODE_PRIVATE)
+                            .edit().putString("my_team", teamLetter).apply()
+                        ShiftWidgetProvider.updateAllWidgets(this@MainActivity)
+                    }
+                }
+            }
             loadUrl("https://turemanz-max.github.io/scmusic/")
         }
         root.addView(webView, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f))
