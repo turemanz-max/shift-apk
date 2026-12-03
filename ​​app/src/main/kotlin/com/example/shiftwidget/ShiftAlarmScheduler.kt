@@ -41,9 +41,15 @@ object ShiftAlarmScheduler {
         if (!enabled) return
 
         val team = prefs.getString("my_team", "B") ?: "B"
-        val (dayH, dayM) = parseHm(prefs.getString("alarm_day_time", "05:20"), 5, 20)
-        val (nightH, nightM) = parseHm(prefs.getString("alarm_night_time", "17:00"), 17, 0)
-        val (eveH, eveM) = parseHm(prefs.getString("alarm_eve_time", "21:00"), 21, 0)
+        val dayStr = prefs.getString("alarm_day_time", "05:20")
+        val nightStr = prefs.getString("alarm_night_time", "17:00")
+        val eveStr = prefs.getString("alarm_eve_time", "21:00")
+        val dayOn = !dayStr.isNullOrBlank()
+        val nightOn = !nightStr.isNullOrBlank()
+        val eveOn = !eveStr.isNullOrBlank()
+        val (dayH, dayM) = parseHm(dayStr, 5, 20)
+        val (nightH, nightM) = parseHm(nightStr, 17, 0)
+        val (eveH, eveM) = parseHm(eveStr, 21, 0)
 
         val alarmManager = context.getSystemService(Context.ALARM_SERVICE) as AlarmManager
         val canExact = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
@@ -59,10 +65,10 @@ object ShiftAlarmScheduler {
 
             val targets = mutableListOf<Triple<Int, Int, String>>()
             when (shift) {
-                "주" -> targets.add(Triple(dayH, dayM, "주간 출근 알람입니다!"))
-                "야" -> targets.add(Triple(nightH, nightM, "야간 출근 알람입니다!"))
+                "주" -> if (dayOn) targets.add(Triple(dayH, dayM, "주간 출근 알람입니다!"))
+                "야" -> if (nightOn) targets.add(Triple(nightH, nightM, "야간 출근 알람입니다!"))
                 "휴" -> {
-                    if (nextShift == "주" || nextShift == "야") {
+                    if (eveOn && (nextShift == "주" || nextShift == "야")) {
                         val nextLabel = if (nextShift == "주") "주간" else "야간"
                         targets.add(Triple(eveH, eveM, "내일은 $nextLabel 출근일입니다!"))
                     }

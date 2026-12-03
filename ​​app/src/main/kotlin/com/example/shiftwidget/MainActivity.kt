@@ -18,6 +18,7 @@ import android.webkit.ValueCallback
 import android.webkit.WebChromeClient
 import android.webkit.WebSettings
 import android.webkit.WebView
+import android.media.RingtoneManager
 import android.webkit.WebViewClient
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
@@ -32,6 +33,30 @@ class MainActivity : AppCompatActivity() {
     private var bound = false
     private lateinit var webView: WebView
     private var filePathCallback: ValueCallback<Array<Uri>>? = null
+
+    private val ringtonePickerLauncher = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        if (result.resultCode == RESULT_OK && result.data != null) {
+            val pickedUri: Uri? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                result.data?.getParcelableExtra(RingtoneManager.EXTRA_RINGTONE_PICKED_URI, Uri::class.java)
+            } else {
+                @Suppress("DEPRECATION")
+                result.data?.getParcelableExtra(RingtoneManager.EXTRA_RINGTONE_PICKED_URI)
+            }
+            val uriStr = pickedUri?.toString() ?: ""
+            val title = if (pickedUri != null) {
+                RingtoneManager.getRingtone(this, pickedUri)?.getTitle(this) ?: "선택한 알람음"
+            } else ""
+            getSharedPreferences("shift_prefs", Context.MODE_PRIVATE)
+                .edit().putString("alarm_sound_uri", uriStr).apply()
+            val safeUri = uriStr.replace("'", "\\'")
+            val safeTitle = title.replace("'", "\\'")
+            webView.post {
+                webView.evaluateJavascript("if(window.onAndroidRingtonePicked)window.onAndroidRingtonePicked('$safeUri','$safeTitle');", null)
+            }
+        }
+    }
 
     private val fileChooserLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
@@ -178,6 +203,29 @@ class MainActivity : AppCompatActivity() {
         fun getBtAutoPlay(): Boolean {
             return getSharedPreferences("shift_music_prefs", Context.MODE_PRIVATE)
                 .getBoolean("bt_auto_play", true)
+        }
+
+        @JavascriptInterface
+        fun saveAlarmSound(uriStr: String) {
+            getSharedPreferences("shift_prefs", Context.MODE_PRIVATE)
+                .edit().putString("alarm_sound_uri", uriStr).apply()
+        }
+
+        @JavascriptInterface
+        fun pickAlarmRingtone(currentUriStr: String) {
+            runOnUiThread {
+                try {
+                    val intent = Intent(RingtoneManager.ACTION_RINGTONE_PICKER).apply {
+                        putExtra(RingtoneManager.EXTRA_RINGTONE_TYPE, RingtoneManager.TYPE_ALARM)
+                        putExtra(RingtoneManager.EXTRA_RINGTONE_SHOW_DEFAULT, true)
+                        putExtra(RingtoneManager.EXTRA_RINGTONE_SHOW_SILENT, false)
+                        if (currentUriStr.isNotBlank()) {
+                            putExtra(RingtoneManager.EXTRA_RINGTONE_EXISTING_URI, Uri.parse(currentUriStr))
+                        }
+                    }
+                    ringtonePickerLauncher.launch(intent)
+                } catch (_: Exception) {}
+            }
         }
 
         @JavascriptInterface
