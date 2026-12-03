@@ -17,6 +17,7 @@ import android.net.Uri
 import android.os.Binder
 import android.os.Build
 import android.os.IBinder
+import android.os.Looper
 import android.os.PowerManager
 import android.provider.MediaStore
 import android.support.v4.media.MediaMetadataCompat
@@ -62,11 +63,22 @@ class MusicPlaybackService : Service() {
         private set
     var currentIndex: Int = -1
         private set
+    var currentTitleText: String = "교대근무표 뮤직"
+        private set
     var isPlayingState: Boolean = false
         private set
     var eqPresetIndex: Int = 0
         private set
     var onStateChanged: (() -> Unit)? = null
+
+    private val mediaCallback = object : MediaSessionCompat.Callback() {
+        override fun onPlay() { resumeOrStartFirst() }
+        override fun onPause() { pauseTrack() }
+        override fun onSkipToNext() { nextTrack() }
+        override fun onSkipToPrevious() { prevTrack() }
+        override fun onStop() { pauseTrack() }
+        override fun onSeekTo(pos: Long) { seekToMs(pos.toInt()) }
+    }
 
     override fun onCreate() {
         super.onCreate()
@@ -74,13 +86,7 @@ class MusicPlaybackService : Service() {
         audioManager = getSystemService(Context.AUDIO_SERVICE) as AudioManager
 
         mediaSession = MediaSessionCompat(this, "ShiftMusicSession").apply {
-            setCallback(object : MediaSessionCompat.Callback() {
-                override fun onPlay() { resumeOrStartFirst() }
-                override fun onPause() { pauseTrack() }
-                override fun onSkipToNext() { nextTrack() }
-                override fun onSkipToPrevious() { prevTrack() }
-                override fun onStop() { pauseTrack() }
-            })
+            setCallback(mediaCallback, android.os.Handler(Looper.getMainLooper()))
             isActive = true
         }
         loadSyncedOrScan()
@@ -90,8 +96,8 @@ class MusicPlaybackService : Service() {
     override fun onBind(intent: Intent?): IBinder = binder
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        MediaButtonReceiver.handleIntent(mediaSession, intent)
-        when (intent?.action) {
+        val action = intent?.action
+        when (action) {
             ACTION_BT_AUTO_PLAY -> {
                 loadSyncedOrScan()
                 if (!isPlayingState && tracks.isNotEmpty()) {
@@ -107,6 +113,9 @@ class MusicPlaybackService : Service() {
             ACTION_STOP -> {
                 pauseTrack()
                 stopForeground(STOP_FOREGROUND_REMOVE)
+            }
+            else -> {
+                MediaButtonReceiver.handleIntent(mediaSession, intent)
             }
         }
         return START_STICKY
@@ -207,6 +216,7 @@ class MusicPlaybackService : Service() {
     fun playDirectUri(uriStr: String, title: String, idx: Int) {
         if (!requestAudioFocus()) return
         if (idx >= 0) currentIndex = idx
+        currentTitleText = title
         getSharedPreferences("shift_music_prefs", Context.MODE_PRIVATE)
             .edit().putInt("last_track_idx", currentIndex.coerceAtLeast(0)).apply()
         try {
@@ -228,22 +238,8 @@ class MusicPlaybackService : Service() {
             }
             setupEqualizer(mediaPlayer!!.audioSessionId)
             isPlayingState = true
-            mediaSession.setMetadata(
-                MediaMetadataCompat.Builder()
-                    .putString(MediaMetadataCompat.METADATA_KEY_TITLE, title)
-                    .putString(MediaMetadataCompat.METADATA_KEY_ARTIST, "교대근무표 뮤직")
-                    .build()
-            )
-            mediaSession.setPlaybackState(
-                PlaybackStateCompat.Builder()
-                    .setActions(
-                        PlaybackStateCompat.ACTION_PLAY or PlaybackStateCompat.ACTION_PAUSE or
-                            PlaybackStateCompat.ACTION_PLAY_PAUSE or PlaybackStateCompat.ACTION_SKIP_TO_NEXT or
-                            PlaybackStateCompat.ACTION_SKIP_TO_PREVIOUS
-                    )
-                    .setState(PlaybackStateCompat.STATE_PLAYING, 0L, 1.0f)
-                    .build()
-            )
+            mediaSession.isActive = true
+            updateMediaSession(PlaybackStateCompat.STATE_PLAYING, title)
             startForeground(NOTIF_ID, buildNotification(title))
             onStateChanged?.invoke()
         } catch (_: Exception) {
@@ -265,8 +261,9 @@ class MusicPlaybackService : Service() {
             if (!requestAudioFocus()) return
             mp.start()
             isPlayingState = true
-            updateMediaSession(PlaybackStateCompat.STATE_PLAYING)
-            startForeground(NOTIF_ID, buildNotification())
+            mediaSession.isActive = true
+            updateMediaSession(PlaybackStateCompat.STATE_PLAYING, currentTitleText)
+            startForeground(NOTIF_ID, buildNotification(currentTitleText))
             onStateChanged?.invoke()
         } else {
             playAt(currentIndex)
@@ -284,9 +281,13 @@ class MusicPlaybackService : Service() {
             mediaPlayer?.let { if (it.isPlaying) it.pause() }
         } catch (_: Exception) {}
         isPlayingState = false
-        updateMediaSession(PlaybackStateCompat.STATE_PAUSED)
-        val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-        nm.notify(NOTIF_ID, buildNotification())
+        updateMediaSession(PlaybackStateCompat.STATE_PAUSED, currentTitleText)
+        try {
+            startForeground(NOTIF_ID, buildNotification(currentTitleText))
+        } catch (_: Exception) {
+            val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            nm.notify(NOTIF_ID, buildNotification(currentTitleText))
+        }
         onStateChanged?.invoke()
     }
 
@@ -304,13 +305,22 @@ class MusicPlaybackService : Service() {
 
     fun getPositionMs(): Int = try { mediaPlayer?.currentPosition ?: 0 } catch (_: Exception) { 0 }
     fun getDurationMs(): Int = try { mediaPlayer?.duration ?: 0 } catch (_: Exception) { 0 }
+
     fun seekToMs(ms: Int) {
-        try { mediaPlayer?.seekTo(ms) } catch (_: Exception) {}
+        try {
+            mediaPlayer?.seekTo(ms)
+            updateMediaSession(
+                if (isPlayingState) PlaybackStateCompat.STATE_PLAYING else PlaybackStateCompat.STATE_PAUSED,
+                currentTitleText
+            )
+        } catch (_: Exception) {}
     }
+
     fun setPlayerVolume(vol: Float) {
         val v = vol.coerceIn(0f, 1f)
         try { mediaPlayer?.setVolume(v, v) } catch (_: Exception) {}
     }
+
     fun applyCustomEqCsv(csv: String) {
         val eq = equalizer ?: return
         try {
@@ -381,25 +391,28 @@ class MusicPlaybackService : Service() {
         }
     }
 
-    private fun updateMediaSession(state: Int) {
+    private fun updateMediaSession(state: Int, customTitle: String? = null) {
         val tr = tracks.getOrNull(currentIndex)
-        if (tr != null) {
-            mediaSession.setMetadata(
-                MediaMetadataCompat.Builder()
-                    .putString(MediaMetadataCompat.METADATA_KEY_TITLE, tr.title)
-                    .putString(MediaMetadataCompat.METADATA_KEY_ARTIST, tr.artist.ifBlank { "교대근무표 뮤직" })
-                    .build()
-            )
-        }
+        val title = customTitle ?: tr?.title ?: "교대근무표 뮤직"
+        val durMs = getDurationMs().toLong().coerceAtLeast(0L)
+        val posMs = getPositionMs().toLong().coerceAtLeast(0L)
+        mediaSession.setMetadata(
+            MediaMetadataCompat.Builder()
+                .putString(MediaMetadataCompat.METADATA_KEY_TITLE, title)
+                .putString(MediaMetadataCompat.METADATA_KEY_ARTIST, tr?.artist?.ifBlank { "교대근무표 뮤직" } ?: "교대근무표 뮤직")
+                .putLong(MediaMetadataCompat.METADATA_KEY_DURATION, durMs)
+                .build()
+        )
         val actions = PlaybackStateCompat.ACTION_PLAY or
             PlaybackStateCompat.ACTION_PAUSE or
             PlaybackStateCompat.ACTION_PLAY_PAUSE or
             PlaybackStateCompat.ACTION_SKIP_TO_NEXT or
-            PlaybackStateCompat.ACTION_SKIP_TO_PREVIOUS
+            PlaybackStateCompat.ACTION_SKIP_TO_PREVIOUS or
+            PlaybackStateCompat.ACTION_SEEK_TO
         mediaSession.setPlaybackState(
             PlaybackStateCompat.Builder()
                 .setActions(actions)
-                .setState(state, 0L, 1.0f)
+                .setState(state, posMs, if (state == PlaybackStateCompat.STATE_PLAYING) 1.0f else 0.0f)
                 .build()
         )
     }
@@ -412,21 +425,30 @@ class MusicPlaybackService : Service() {
         }
     }
 
+    private fun serviceActionPi(reqCode: Int, actionName: String): PendingIntent {
+        val intent = Intent(this, MusicPlaybackService::class.java).setAction(actionName)
+        val flags = PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            PendingIntent.getForegroundService(this, reqCode, intent, flags)
+        } else {
+            PendingIntent.getService(this, reqCode, intent, flags)
+        }
+    }
+
     private fun buildNotification(customTitle: String? = null): Notification {
         val tr = tracks.getOrNull(currentIndex)
         val openIntent = PendingIntent.getActivity(
             this, 0, Intent(this, MainActivity::class.java),
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
-        val piFlags = PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-        val prevPi = PendingIntent.getService(this, 1, Intent(this, MusicPlaybackService::class.java).setAction(ACTION_PREV), piFlags)
-        val playPi = PendingIntent.getService(this, 2, Intent(this, MusicPlaybackService::class.java).setAction(ACTION_PLAY_PAUSE), piFlags)
-        val nextPi = PendingIntent.getService(this, 3, Intent(this, MusicPlaybackService::class.java).setAction(ACTION_NEXT), piFlags)
+        val prevPi = serviceActionPi(1, ACTION_PREV)
+        val playPi = serviceActionPi(2, ACTION_PLAY_PAUSE)
+        val nextPi = serviceActionPi(3, ACTION_NEXT)
 
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setContentTitle(customTitle ?: tr?.title ?: "교대근무표 뮤직")
             .setContentText(tr?.artist?.ifBlank { "자동차 블루투스 자동재생" } ?: "재생 준비됨")
-            .setSmallIcon(android.R.drawable.ic_media_play)
+            .setSmallIcon(R.drawable.ic_launcher_shift)
             .setContentIntent(openIntent)
             .addAction(android.R.drawable.ic_media_previous, "이전", prevPi)
             .addAction(if (isPlayingState) android.R.drawable.ic_media_pause else android.R.drawable.ic_media_play, if (isPlayingState) "일시정지" else "재생", playPi)
@@ -437,7 +459,6 @@ class MusicPlaybackService : Service() {
     }
 
     override fun onTaskRemoved(rootIntent: Intent?) {
-        // 앱을 최근 목록에서 닫아도 재생 중이면 계속 재생 유지
         if (!isPlayingState) {
             super.onTaskRemoved(rootIntent)
         }
