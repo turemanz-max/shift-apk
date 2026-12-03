@@ -11,13 +11,46 @@ import java.time.ZoneId
 
 object ShiftAlarmScheduler {
 
+    private fun parseHm(hm: String?, defH: Int, defM: Int): Pair<Int, Int> {
+        if (hm.isNullOrBlank() || !hm.contains(":")) return defH to defM
+        val parts = hm.split(":")
+        val h = parts.getOrNull(0)?.toIntOrNull() ?: defH
+        val m = parts.getOrNull(1)?.toIntOrNull() ?: defM
+        return h.coerceIn(0, 23) to m.coerceIn(0, 59)
+    }
+
+    fun cancelAllAlarms(context: Context) {
+        val alarmManager = context.getSystemService(Context.ALARM_SERVICE) as AlarmManager
+        for (rc in 1000..1030) {
+            val intent = Intent(context, ShiftAlarmReceiver::class.java)
+            val pi = PendingIntent.getBroadcast(
+                context, rc, intent,
+                PendingIntent.FLAG_NO_CREATE or PendingIntent.FLAG_IMMUTABLE
+            )
+            if (pi != null) {
+                alarmManager.cancel(pi)
+                pi.cancel()
+            }
+        }
+    }
+
     fun scheduleNextAlarms(context: Context) {
         val prefs = context.getSharedPreferences("shift_prefs", Context.MODE_PRIVATE)
+        val enabled = prefs.getBoolean("alarm_enabled", true)
+        cancelAllAlarms(context)
+        if (!enabled) return
+
         val team = prefs.getString("my_team", "B") ?: "B"
+        val (dayH, dayM) = parseHm(prefs.getString("alarm_day_time", "05:20"), 5, 20)
+        val (nightH, nightM) = parseHm(prefs.getString("alarm_night_time", "17:00"), 17, 0)
+        val (eveH, eveM) = parseHm(prefs.getString("alarm_eve_time", "21:00"), 21, 0)
+
         val alarmManager = context.getSystemService(Context.ALARM_SERVICE) as AlarmManager
+        val canExact = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            alarmManager.canScheduleExactAlarms()
+        } else true
 
         val now = LocalDateTime.now()
-        // 향후 7일간 근무에 맞는 백그라운드 알람 예약
         var requestCode = 1000
         for (dayOffset in 0..6) {
             val date = LocalDate.now().plusDays(dayOffset.toLong())
@@ -26,18 +59,12 @@ object ShiftAlarmScheduler {
 
             val targets = mutableListOf<Triple<Int, Int, String>>()
             when (shift) {
-                "주" -> {
-                    targets.add(Triple(5, 20, "주간 출근 기상 (06:30 출근)"))
-                    targets.add(Triple(6, 0, "주간 출근 출발"))
-                }
-                "야" -> {
-                    targets.add(Triple(17, 0, "야간 출근 기상/식사 (18:30 출근)"))
-                    targets.add(Triple(18, 0, "야간 출근 출발"))
-                }
+                "주" -> targets.add(Triple(dayH, dayM, "주간 출근 알람입니다!"))
+                "야" -> targets.add(Triple(nightH, nightM, "야간 출근 알람입니다!"))
                 "휴" -> {
                     if (nextShift == "주" || nextShift == "야") {
-                        val nextLabel = if (nextShift == "주") "주간(06:30~18:30)" else "야간(18:30~06:30)"
-                        targets.add(Triple(21, 0, "내일은 $nextLabel 출근일입니다!"))
+                        val nextLabel = if (nextShift == "주") "주간" else "야간"
+                        targets.add(Triple(eveH, eveM, "내일은 $nextLabel 출근일입니다!"))
                     }
                 }
             }
@@ -47,18 +74,20 @@ object ShiftAlarmScheduler {
                 if (triggerDt.isAfter(now)) {
                     val triggerMs = triggerDt.atZone(ZoneId.systemDefault()).toInstant().toEpochMilli()
                     val intent = Intent(context, ShiftAlarmReceiver::class.java).apply {
-                        putExtra("alarm_title", "${team}조 교대근무 알림")
+                        putExtra("alarm_title", "${team}조 교대근무 알람")
                         putExtra("alarm_body", msg)
                         putExtra("notif_id", requestCode)
                     }
                     val pi = PendingIntent.getBroadcast(
-                        context,
-                        requestCode,
-                        intent,
+                        context, requestCode, intent,
                         PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
                     )
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-                        alarmManager.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, triggerMs, pi)
+                        if (canExact) {
+                            alarmManager.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, triggerMs, pi)
+                        } else {
+                            alarmManager.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, triggerMs, pi)
+                        }
                     } else {
                         alarmManager.setExact(AlarmManager.RTC_WAKEUP, triggerMs, pi)
                     }

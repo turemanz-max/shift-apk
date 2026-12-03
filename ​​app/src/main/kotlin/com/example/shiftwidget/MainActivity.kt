@@ -3,6 +3,7 @@ package com.example.shiftwidget
 import android.Manifest
 import android.annotation.SuppressLint
 import android.content.ComponentName
+import android.content.ContentUris
 import android.content.Context
 import android.content.Intent
 import android.content.ServiceConnection
@@ -11,9 +12,11 @@ import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.IBinder
+import android.provider.MediaStore
 import android.webkit.JavascriptInterface
 import android.webkit.ValueCallback
 import android.webkit.WebChromeClient
+import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import androidx.activity.result.contract.ActivityResultContracts
@@ -62,10 +65,66 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun directScanFallback(): List<LocalTrack> {
+        val list = mutableListOf<LocalTrack>()
+        val uri = MediaStore.Audio.Media.EXTERNAL_CONTENT_URI
+        val pathColName = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            MediaStore.Audio.Media.RELATIVE_PATH
+        } else {
+            @Suppress("DEPRECATION")
+            MediaStore.Audio.Media.DATA
+        }
+        val proj = arrayOf(
+            MediaStore.Audio.Media._ID,
+            MediaStore.Audio.Media.TITLE,
+            MediaStore.Audio.Media.ARTIST,
+            MediaStore.Audio.Media.IS_MUSIC,
+            MediaStore.Audio.Media.DURATION,
+            MediaStore.Audio.Media.SIZE,
+            pathColName
+        )
+        val junkKeywords = listOf(
+            "call", "record", "voice", "sound", "notification", "ringtone",
+            "alarm", "kakaotalk", "whatsapp", "telegram", "통화", "녹음", "음성"
+        )
+        try {
+            contentResolver.query(uri, proj, "${MediaStore.Audio.Media.IS_MUSIC} != 0", null, "${MediaStore.Audio.Media.TITLE} ASC")?.use { c ->
+                val idCol = c.getColumnIndexOrThrow(MediaStore.Audio.Media._ID)
+                val titleCol = c.getColumnIndexOrThrow(MediaStore.Audio.Media.TITLE)
+                val artistCol = c.getColumnIndexOrThrow(MediaStore.Audio.Media.ARTIST)
+                val durCol = c.getColumnIndexOrThrow(MediaStore.Audio.Media.DURATION)
+                val sizeCol = c.getColumnIndex(MediaStore.Audio.Media.SIZE)
+                val pathCol = c.getColumnIndex(pathColName)
+                while (c.moveToNext()) {
+                    if (c.getLong(durCol) < 30000) continue
+                    val relPath = (if (pathCol >= 0) c.getString(pathCol) else "")?.lowercase() ?: ""
+                    val title = c.getString(titleCol) ?: "Unknown"
+                    val titleLower = title.lowercase()
+                    if (junkKeywords.any { relPath.contains(it) || titleLower.startsWith(it) }) continue
+                    val id = c.getLong(idCol)
+                    val artist = c.getString(artistCol) ?: ""
+                    val sz = if (sizeCol >= 0) c.getLong(sizeCol) else 0L
+                    val contentUri = ContentUris.withAppendedId(MediaStore.Audio.Media.EXTERNAL_CONTENT_URI, id)
+                    list.add(LocalTrack(id, title, artist, contentUri, sz))
+                }
+            }
+        } catch (_: Exception) {}
+        return list
+    }
+
     inner class ShiftAndroidBridge {
         @JavascriptInterface
         fun scanDeviceMusic(): String {
-            val list = musicService?.scanDeviceMusic() ?: emptyList()
+            val audioPerm = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                Manifest.permission.READ_MEDIA_AUDIO
+            } else {
+                Manifest.permission.READ_EXTERNAL_STORAGE
+            }
+            if (ContextCompat.checkSelfPermission(this@MainActivity, audioPerm) != PackageManager.PERMISSION_GRANTED) {
+                runOnUiThread { requestAppPermissions() }
+                return "[]"
+            }
+            val list = musicService?.scanDeviceMusic() ?: directScanFallback()
             val arr = JSONArray()
             for (t in list) {
                 val obj = JSONObject()
@@ -81,12 +140,22 @@ class MainActivity : AppCompatActivity() {
 
         @JavascriptInterface
         fun syncPlaylist(json: String) {
+            getSharedPreferences("shift_music_prefs", Context.MODE_PRIVATE)
+                .edit().putString("synced_playlist_json", json).apply()
             musicService?.updateSyncedPlaylist(json)
         }
 
         @JavascriptInterface
         fun playUri(uri: String, title: String, idx: Int) {
-            musicService?.playDirectUri(uri, title, idx)
+            val svc = musicService
+            if (svc != null) {
+                svc.playDirectUri(uri, title, idx)
+            } else {
+                val i = Intent(this@MainActivity, MusicPlaybackService::class.java).apply {
+                    action = MusicPlaybackService.ACTION_PLAY_PAUSE
+                }
+                ContextCompat.startForegroundService(this@MainActivity, i)
+            }
         }
 
         @JavascriptInterface
@@ -110,6 +179,17 @@ class MainActivity : AppCompatActivity() {
             return getSharedPreferences("shift_music_prefs", Context.MODE_PRIVATE)
                 .getBoolean("bt_auto_play", true)
         }
+
+        @JavascriptInterface
+        fun saveAlarmConfig(enabled: Boolean, dayTime: String, nightTime: String, eveTime: String) {
+            getSharedPreferences("shift_prefs", Context.MODE_PRIVATE).edit()
+                .putBoolean("alarm_enabled", enabled)
+                .putString("alarm_day_time", dayTime)
+                .putString("alarm_night_time", nightTime)
+                .putString("alarm_eve_time", eveTime)
+                .apply()
+            ShiftAlarmScheduler.scheduleNextAlarms(this@MainActivity)
+        }
     }
 
     @SuppressLint("SetJavaScriptEnabled")
@@ -120,8 +200,10 @@ class MainActivity : AppCompatActivity() {
         ShiftAlarmScheduler.scheduleNextAlarms(this)
 
         webView = WebView(this).apply {
+            clearCache(true)
             settings.javaScriptEnabled = true
             settings.domStorageEnabled = true
+            settings.cacheMode = WebSettings.LOAD_NO_CACHE
             settings.mediaPlaybackRequiresUserGesture = false
             addJavascriptInterface(ShiftAndroidBridge(), "ShiftAndroid")
             webChromeClient = object : WebChromeClient() {
@@ -133,11 +215,12 @@ class MainActivity : AppCompatActivity() {
                     this@MainActivity.filePathCallback?.onReceiveValue(null)
                     this@MainActivity.filePathCallback = filePathCallback
                     return try {
-                        val intent = fileChooserParams?.createIntent() ?: Intent(Intent.ACTION_GET_CONTENT).apply {
+                        val intent = Intent(Intent.ACTION_GET_CONTENT).apply {
+                            addCategory(Intent.CATEGORY_OPENABLE)
                             type = "audio/*"
                             putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
                         }
-                        fileChooserLauncher.launch(intent)
+                        fileChooserLauncher.launch(Intent.createChooser(intent, "음악 파일 선택"))
                         true
                     } catch (_: Exception) {
                         this@MainActivity.filePathCallback = null
