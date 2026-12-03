@@ -58,12 +58,19 @@ class MusicPlaybackService : Service() {
     private lateinit var mediaSession: MediaSessionCompat
     private lateinit var audioManager: AudioManager
     private var focusRequest: AudioFocusRequest? = null
+    private var hasAudioFocus: Boolean = false
+    private val audioFocusListener = AudioManager.OnAudioFocusChangeListener { change ->
+        if (change == AudioManager.AUDIOFOCUS_LOSS) {
+            hasAudioFocus = false
+            pauseTrack()
+        }
+    }
 
     var tracks: MutableList<LocalTrack> = mutableListOf()
         private set
     var currentIndex: Int = -1
         private set
-    var currentTitleText: String = "교대근무표 뮤직"
+    var currentTitleText: String = ""
         private set
     var isPlayingState: Boolean = false
         private set
@@ -370,39 +377,39 @@ class MusicPlaybackService : Service() {
     }
 
     private fun requestAudioFocus(): Boolean {
-        val listener = AudioManager.OnAudioFocusChangeListener { change ->
-            if (change == AudioManager.AUDIOFOCUS_LOSS) pauseTrack()
-        }
-        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            val req = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
+        if (hasAudioFocus) return true
+        val granted = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val req = focusRequest ?: AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
                 .setAudioAttributes(
                     AudioAttributes.Builder()
                         .setUsage(AudioAttributes.USAGE_MEDIA)
                         .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
                         .build()
                 )
-                .setOnAudioFocusChangeListener(listener)
-                .build()
-            focusRequest = req
+                .setOnAudioFocusChangeListener(audioFocusListener)
+                .build().also { focusRequest = it }
             audioManager.requestAudioFocus(req) == AudioManager.AUDIOFOCUS_REQUEST_GRANTED
         } else {
             @Suppress("DEPRECATION")
-            audioManager.requestAudioFocus(listener, AudioManager.STREAM_MUSIC, AudioManager.AUDIOFOCUS_GAIN) == AudioManager.AUDIOFOCUS_REQUEST_GRANTED
+            audioManager.requestAudioFocus(audioFocusListener, AudioManager.STREAM_MUSIC, AudioManager.AUDIOFOCUS_GAIN) == AudioManager.AUDIOFOCUS_REQUEST_GRANTED
         }
+        hasAudioFocus = granted
+        return granted
     }
 
     private fun updateMediaSession(state: Int, customTitle: String? = null) {
         val tr = tracks.getOrNull(currentIndex)
-        val title = customTitle ?: tr?.title ?: "교대근무표 뮤직"
+        val title = (customTitle ?: tr?.title ?: "").ifBlank { "음악 재생" }
+        val artistClean = tr?.artist?.takeIf { it.isNotBlank() && it != "<unknown>" } ?: ""
         val durMs = getDurationMs().toLong().coerceAtLeast(0L)
         val posMs = getPositionMs().toLong().coerceAtLeast(0L)
-        mediaSession.setMetadata(
-            MediaMetadataCompat.Builder()
-                .putString(MediaMetadataCompat.METADATA_KEY_TITLE, title)
-                .putString(MediaMetadataCompat.METADATA_KEY_ARTIST, tr?.artist?.ifBlank { "교대근무표 뮤직" } ?: "교대근무표 뮤직")
-                .putLong(MediaMetadataCompat.METADATA_KEY_DURATION, durMs)
-                .build()
-        )
+        val metaBuilder = MediaMetadataCompat.Builder()
+            .putString(MediaMetadataCompat.METADATA_KEY_TITLE, title)
+            .putLong(MediaMetadataCompat.METADATA_KEY_DURATION, durMs)
+        if (artistClean.isNotEmpty()) {
+            metaBuilder.putString(MediaMetadataCompat.METADATA_KEY_ARTIST, artistClean)
+        }
+        mediaSession.setMetadata(metaBuilder.build())
         val actions = PlaybackStateCompat.ACTION_PLAY or
             PlaybackStateCompat.ACTION_PAUSE or
             PlaybackStateCompat.ACTION_PLAY_PAUSE or
@@ -446,8 +453,8 @@ class MusicPlaybackService : Service() {
         val nextPi = serviceActionPi(3, ACTION_NEXT)
 
         return NotificationCompat.Builder(this, CHANNEL_ID)
-            .setContentTitle(customTitle ?: tr?.title ?: "교대근무표 뮤직")
-            .setContentText(tr?.artist?.ifBlank { "자동차 블루투스 자동재생" } ?: "재생 준비됨")
+            .setContentTitle((customTitle ?: tr?.title ?: "").ifBlank { "음악 재생" })
+            .setContentText(tr?.artist?.takeIf { it.isNotBlank() && it != "<unknown>" } ?: "")
             .setSmallIcon(R.drawable.ic_launcher_shift)
             .setContentIntent(openIntent)
             .addAction(android.R.drawable.ic_media_previous, "이전", prevPi)
@@ -467,6 +474,10 @@ class MusicPlaybackService : Service() {
     override fun onDestroy() {
         equalizer?.release()
         mediaPlayer?.release()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            focusRequest?.let { audioManager.abandonAudioFocusRequest(it) }
+        }
+        hasAudioFocus = false
         mediaSession.release()
         super.onDestroy()
     }
