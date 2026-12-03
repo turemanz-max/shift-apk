@@ -1,0 +1,351 @@
+package com.example.shiftwidget
+
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.app.Service
+import android.content.ContentUris
+import android.content.Context
+import android.content.Intent
+import android.media.AudioAttributes
+import android.media.AudioFocusRequest
+import android.media.AudioManager
+import android.media.MediaPlayer
+import android.media.audiofx.Equalizer
+import android.net.Uri
+import android.os.Binder
+import android.os.Build
+import android.os.IBinder
+import android.os.PowerManager
+import android.provider.MediaStore
+import android.support.v4.media.MediaMetadataCompat
+import android.support.v4.media.session.MediaSessionCompat
+import android.support.v4.media.session.PlaybackStateCompat
+import androidx.core.app.NotificationCompat
+import androidx.media.app.NotificationCompat.MediaStyle
+import androidx.media.session.MediaButtonReceiver
+
+data class LocalTrack(
+    val id: Long,
+    val title: String,
+    val artist: String,
+    val uri: Uri
+)
+
+class MusicPlaybackService : Service() {
+
+    companion object {
+        const val CHANNEL_ID = "shift_music_channel"
+        const val NOTIF_ID = 2001
+        const val ACTION_BT_AUTO_PLAY = "com.example.shiftwidget.ACTION_BT_AUTO_PLAY"
+        const val ACTION_PLAY_PAUSE = "com.example.shiftwidget.ACTION_PLAY_PAUSE"
+        const val ACTION_NEXT = "com.example.shiftwidget.ACTION_NEXT"
+        const val ACTION_PREV = "com.example.shiftwidget.ACTION_PREV"
+        const val ACTION_STOP = "com.example.shiftwidget.ACTION_STOP"
+    }
+
+    inner class LocalBinder : Binder() {
+        fun getService(): MusicPlaybackService = this@MusicPlaybackService
+    }
+
+    private val binder = LocalBinder()
+    private var mediaPlayer: MediaPlayer? = null
+    private var equalizer: Equalizer? = null
+    private lateinit var mediaSession: MediaSessionCompat
+    private lateinit var audioManager: AudioManager
+    private var focusRequest: AudioFocusRequest? = null
+
+    var tracks: MutableList<LocalTrack> = mutableListOf()
+        private set
+    var currentIndex: Int = -1
+        private set
+    var isPlayingState: Boolean = false
+        private set
+    var eqPresetIndex: Int = 0
+        private set
+    var onStateChanged: (() -> Unit)? = null
+
+    override fun onCreate() {
+        super.onCreate()
+        createNotificationChannel()
+        audioManager = getSystemService(Context.AUDIO_SERVICE) as AudioManager
+
+        mediaSession = MediaSessionCompat(this, "ShiftMusicSession").apply {
+            setCallback(object : MediaSessionCompat.Callback() {
+                override fun onPlay() {
+                    resumeOrStartFirst()
+                }
+                override fun onPause() {
+                    pauseTrack()
+                }
+                override fun onSkipToNext() {
+                    nextTrack()
+                }
+                override fun onSkipToPrevious() {
+                    prevTrack()
+                }
+                override fun onStop() {
+                    pauseTrack()
+                }
+            })
+            isActive = true
+        }
+        scanDeviceMusic()
+    }
+
+    override fun onBind(intent: Intent?): IBinder = binder
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        MediaButtonReceiver.handleIntent(mediaSession, intent)
+        when (intent?.action) {
+            ACTION_BT_AUTO_PLAY -> {
+                if (tracks.isEmpty()) scanDeviceMusic()
+                if (!isPlayingState && tracks.isNotEmpty()) {
+                    startForeground(NOTIF_ID, buildNotification())
+                    resumeOrStartFirst()
+                }
+            }
+            ACTION_PLAY_PAUSE -> {
+                if (isPlayingState) pauseTrack() else resumeOrStartFirst()
+            }
+            ACTION_NEXT -> nextTrack()
+            ACTION_PREV -> prevTrack()
+            ACTION_STOP -> {
+                pauseTrack()
+                stopForeground(STOP_FOREGROUND_REMOVE)
+            }
+        }
+        return START_STICKY
+    }
+
+    fun scanDeviceMusic(): List<LocalTrack> {
+        val list = mutableListOf<LocalTrack>()
+        val uri = MediaStore.Audio.Media.EXTERNAL_CONTENT_URI
+        val proj = arrayOf(
+            MediaStore.Audio.Media._ID,
+            MediaStore.Audio.Media.TITLE,
+            MediaStore.Audio.Media.ARTIST,
+            MediaStore.Audio.Media.IS_MUSIC,
+            MediaStore.Audio.Media.DURATION
+        )
+        val sel = "${MediaStore.Audio.Media.IS_MUSIC} != 0"
+        try {
+            contentResolver.query(uri, proj, sel, null, "${MediaStore.Audio.Media.TITLE} ASC")?.use { c ->
+                val idCol = c.getColumnIndexOrThrow(MediaStore.Audio.Media._ID)
+                val titleCol = c.getColumnIndexOrThrow(MediaStore.Audio.Media.TITLE)
+                val artistCol = c.getColumnIndexOrThrow(MediaStore.Audio.Media.ARTIST)
+                val durCol = c.getColumnIndexOrThrow(MediaStore.Audio.Media.DURATION)
+                while (c.moveToNext()) {
+                    val dur = c.getLong(durCol)
+                    if (dur < 5000) continue // 5초 미만 알림음 제외
+                    val id = c.getLong(idCol)
+                    val title = c.getString(titleCol) ?: "Unknown"
+                    val artist = c.getString(artistCol) ?: ""
+                    val contentUri = ContentUris.withAppendedId(MediaStore.Audio.Media.EXTERNAL_CONTENT_URI, id)
+                    list.add(LocalTrack(id, title, artist, contentUri))
+                }
+            }
+        } catch (_: Exception) {
+        }
+        tracks = list
+        if (currentIndex >= tracks.size) currentIndex = if (tracks.isNotEmpty()) 0 else -1
+        onStateChanged?.invoke()
+        return tracks
+    }
+
+    fun resumeOrStartFirst() {
+        if (tracks.isEmpty()) scanDeviceMusic()
+        if (tracks.isEmpty()) return
+        if (currentIndex < 0 || currentIndex >= tracks.size) {
+            val prefs = getSharedPreferences("shift_music_prefs", Context.MODE_PRIVATE)
+            val savedIdx = prefs.getInt("last_track_idx", 0)
+            playAt(if (savedIdx in tracks.indices) savedIdx else 0)
+            return
+        }
+        val mp = mediaPlayer
+        if (mp != null) {
+            if (!requestAudioFocus()) return
+            mp.start()
+            isPlayingState = true
+            updateMediaSession(PlaybackStateCompat.STATE_PLAYING)
+            startForeground(NOTIF_ID, buildNotification())
+            onStateChanged?.invoke()
+        } else {
+            playAt(currentIndex)
+        }
+    }
+
+    fun playAt(index: Int) {
+        if (index !in tracks.indices) return
+        if (!requestAudioFocus()) return
+        currentIndex = index
+        getSharedPreferences("shift_music_prefs", Context.MODE_PRIVATE)
+            .edit().putInt("last_track_idx", index).apply()
+
+        val tr = tracks[index]
+        try {
+            equalizer?.release()
+            equalizer = null
+            mediaPlayer?.release()
+            mediaPlayer = MediaPlayer().apply {
+                setWakeMode(applicationContext, PowerManager.PARTIAL_WAKE_LOCK)
+                setAudioAttributes(
+                    AudioAttributes.Builder()
+                        .setUsage(AudioAttributes.USAGE_MEDIA)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+                        .build()
+                )
+                setDataSource(applicationContext, tr.uri)
+                setOnCompletionListener { nextTrack() }
+                prepare()
+                start()
+            }
+            setupEqualizer(mediaPlayer!!.audioSessionId)
+            isPlayingState = true
+            updateMediaSession(PlaybackStateCompat.STATE_PLAYING)
+            startForeground(NOTIF_ID, buildNotification())
+            onStateChanged?.invoke()
+        } catch (_: Exception) {
+            isPlayingState = false
+            onStateChanged?.invoke()
+        }
+    }
+
+    fun pauseTrack() {
+        try {
+            mediaPlayer?.let { if (it.isPlaying) it.pause() }
+        } catch (_: Exception) {}
+        isPlayingState = false
+        updateMediaSession(PlaybackStateCompat.STATE_PAUSED)
+        val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        nm.notify(NOTIF_ID, buildNotification())
+        onStateChanged?.invoke()
+    }
+
+    fun nextTrack() {
+        if (tracks.isEmpty()) return
+        val next = (currentIndex + 1) % tracks.size
+        playAt(next)
+    }
+
+    fun prevTrack() {
+        if (tracks.isEmpty()) return
+        val prev = if (currentIndex - 1 < 0) tracks.size - 1 else currentIndex - 1
+        playAt(prev)
+    }
+
+    fun applyEqPreset(presetIdx: Int) {
+        eqPresetIndex = presetIdx
+        val eq = equalizer ?: return
+        try {
+            val bands = eq.numberOfBands.toInt()
+            val range = eq.bandLevelRange
+            val min = range[0].toInt()
+            val max = range[1].toInt()
+            // 0:기본, 1:초저음, 2:보컬, 3:록, 4:재즈
+            val ratios = when (presetIdx) {
+                1 -> listOf(0.85f, 0.55f, 0.0f, 0.15f, 0.25f)
+                2 -> listOf(-0.2f, 0.1f, 0.65f, 0.5f, 0.15f)
+                3 -> listOf(0.6f, 0.2f, -0.2f, 0.5f, 0.7f)
+                4 -> listOf(0.4f, 0.2f, 0.1f, 0.3f, 0.45f)
+                else -> listOf(0f, 0f, 0f, 0f, 0f)
+            }
+            for (b in 0 until bands) {
+                val r = ratios.getOrElse(b) { 0f }
+                val lvl = (r * max).toInt().coerceIn(min, max).toShort()
+                eq.setBandLevel(b.toShort(), lvl)
+            }
+        } catch (_: Exception) {}
+    }
+
+    private fun setupEqualizer(sessionId: Int) {
+        try {
+            equalizer = Equalizer(0, sessionId).apply { enabled = true }
+            applyEqPreset(eqPresetIndex)
+        } catch (_: Exception) {}
+    }
+
+    private fun requestAudioFocus(): Boolean {
+        val listener = AudioManager.OnAudioFocusChangeListener { change ->
+            if (change == AudioManager.AUDIOFOCUS_LOSS) pauseTrack()
+        }
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val req = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
+                .setAudioAttributes(
+                    AudioAttributes.Builder()
+                        .setUsage(AudioAttributes.USAGE_MEDIA)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+                        .build()
+                )
+                .setOnAudioFocusChangeListener(listener)
+                .build()
+            focusRequest = req
+            audioManager.requestAudioFocus(req) == AudioManager.AUDIOFOCUS_REQUEST_GRANTED
+        } else {
+            @Suppress("DEPRECATION")
+            audioManager.requestAudioFocus(listener, AudioManager.STREAM_MUSIC, AudioManager.AUDIOFOCUS_GAIN) == AudioManager.AUDIOFOCUS_REQUEST_GRANTED
+        }
+    }
+
+    private fun updateMediaSession(state: Int) {
+        val tr = tracks.getOrNull(currentIndex)
+        if (tr != null) {
+            mediaSession.setMetadata(
+                MediaMetadataCompat.Builder()
+                    .putString(MediaMetadataCompat.METADATA_KEY_TITLE, tr.title)
+                    .putString(MediaMetadataCompat.METADATA_KEY_ARTIST, tr.artist.ifBlank { "내 음악" })
+                    .build()
+            )
+        }
+        val actions = PlaybackStateCompat.ACTION_PLAY or
+            PlaybackStateCompat.ACTION_PAUSE or
+            PlaybackStateCompat.ACTION_PLAY_PAUSE or
+            PlaybackStateCompat.ACTION_SKIP_TO_NEXT or
+            PlaybackStateCompat.ACTION_SKIP_TO_PREVIOUS
+        mediaSession.setPlaybackState(
+            PlaybackStateCompat.Builder()
+                .setActions(actions)
+                .setState(state, 0L, 1.0f)
+                .build()
+        )
+    }
+
+    private fun createNotificationChannel() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val ch = NotificationChannel(CHANNEL_ID, "음악 백그라운드 재생", NotificationManager.IMPORTANCE_LOW)
+            val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            nm.createNotificationChannel(ch)
+        }
+    }
+
+    private fun buildNotification(): Notification {
+        val tr = tracks.getOrNull(currentIndex)
+        val openIntent = PendingIntent.getActivity(
+            this, 0, Intent(this, MainActivity::class.java),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        val prevPi = PendingIntent.getService(this, 1, Intent(this, MusicPlaybackService::class.java).setAction(ACTION_PREV), PendingIntent.FLAG_IMMUTABLE)
+        val playPi = PendingIntent.getService(this, 2, Intent(this, MusicPlaybackService::class.java).setAction(ACTION_PLAY_PAUSE), PendingIntent.FLAG_IMMUTABLE)
+        val nextPi = PendingIntent.getService(this, 3, Intent(this, MusicPlaybackService::class.java).setAction(ACTION_NEXT), PendingIntent.FLAG_IMMUTABLE)
+
+        return NotificationCompat.Builder(this, CHANNEL_ID)
+            .setContentTitle(tr?.title ?: "교대근무표 뮤직")
+            .setContentText(tr?.artist?.ifBlank { "자동차 블루투스 자동재생 대기중" } ?: "재생 준비됨")
+            .setSmallIcon(android.R.drawable.ic_media_play)
+            .setContentIntent(openIntent)
+            .addAction(android.R.drawable.ic_media_previous, "이전", prevPi)
+            .addAction(if (isPlayingState) android.R.drawable.ic_media_pause else android.R.drawable.ic_media_play, if (isPlayingState) "일시정지" else "재생", playPi)
+            .addAction(android.R.drawable.ic_media_next, "다음", nextPi)
+            .setStyle(MediaStyle().setMediaSession(mediaSession.sessionToken).setShowActionsInCompactView(0, 1, 2))
+            .setOngoing(isPlayingState)
+            .build()
+    }
+
+    override fun onDestroy() {
+        equalizer?.release()
+        mediaPlayer?.release()
+        mediaSession.release()
+        super.onDestroy()
+    }
+}

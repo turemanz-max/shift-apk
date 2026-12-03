@@ -74,26 +74,39 @@ class ShiftWidgetProvider : AppWidgetProvider() {
             val todayShift = getShift(myTeam, today)
             val tomorrowShift = getShift(myTeam, tomorrow)
 
+            fun dateColor(d: LocalDate): Int = when (d.dayOfWeek.value) {
+                6 -> 0xFF60A5FA.toInt()
+                7 -> 0xFFF87171.toInt()
+                else -> 0xFFFFFFFF.toInt()
+            }
+            fun shiftTextColor(s: String): Int = if (s == "주") 0xFF111827.toInt() else 0xFFFFFFFF.toInt()
+
             val views = RemoteViews(context.packageName, R.layout.widget_shift_2day)
             views.setTextViewText(R.id.tv_today_day, today.dayOfMonth.toString())
             views.setTextViewText(R.id.tv_today_dow, getKoreanDow(today))
+            views.setTextColor(R.id.tv_today_day, dateColor(today))
+            views.setTextColor(R.id.tv_today_dow, dateColor(today))
             views.setTextViewText(R.id.tv_today_shift, todayShift)
+            views.setTextColor(R.id.tv_today_shift, shiftTextColor(todayShift))
             views.setInt(R.id.tv_today_shift, "setBackgroundResource", getCircleDrawable(todayShift))
 
             views.setTextViewText(R.id.tv_tmr_day, tomorrow.dayOfMonth.toString())
             views.setTextViewText(R.id.tv_tmr_dow, getKoreanDow(tomorrow))
+            views.setTextColor(R.id.tv_tmr_day, dateColor(tomorrow))
+            views.setTextColor(R.id.tv_tmr_dow, dateColor(tomorrow))
             views.setTextViewText(R.id.tv_tmr_shift, tomorrowShift)
+            views.setTextColor(R.id.tv_tmr_shift, shiftTextColor(tomorrowShift))
             views.setInt(R.id.tv_tmr_shift, "setBackgroundResource", getCircleDrawable(tomorrowShift))
 
-            // 위젯 터치 시 앱 실행
-            val launchIntent = context.packageManager.getLaunchIntentForPackage(context.packageName)
-            if (launchIntent != null) {
-                val pendingIntent = PendingIntent.getActivity(
-                    context, 0, launchIntent,
-                    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-                )
-                views.setOnClickPendingIntent(R.id.widget_root, pendingIntent)
+            // 위젯 터치 시 근무표(MainActivity) 바로 열기
+            val launchIntent = Intent(context, MainActivity::class.java).apply {
+                flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
             }
+            val pendingIntent = PendingIntent.getActivity(
+                context, appWidgetId, launchIntent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            )
+            views.setOnClickPendingIntent(R.id.widget_root, pendingIntent)
 
             appWidgetManager.updateAppWidget(appWidgetId, views)
         }
